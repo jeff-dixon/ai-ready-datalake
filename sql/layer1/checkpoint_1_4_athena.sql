@@ -3,8 +3,8 @@
 -- ---------------------------------------------------------------------
 -- Run each step in the Athena console, one statement at a time.
 -- Replace these placeholders first:
---   your_db          -> your Glue database
---   inspections      -> your existing Iceberg table (left untouched)
+--   osha          -> your Glue database
+--   inspection      -> your existing Iceberg table (left untouched)
 --   s3://your-bucket -> your bucket
 --
 -- Everything runs on COPIES, so the September table stays as-is.
@@ -17,46 +17,46 @@
 -- ---------------------------------------------------------------------
 -- STEP 0. Baseline: confirm the source table and look at its metadata
 -- ---------------------------------------------------------------------
-SELECT COUNT(*) FROM your_db.inspections;
+SELECT COUNT(*) FROM osha.inspection;
 
 -- Snapshot history: every commit the table has seen
 SELECT committed_at, snapshot_id, operation
-FROM "your_db"."inspections$snapshots"
+FROM "osha"."inspection$snapshots"
 ORDER BY committed_at;
 
 -- File layout: how many data files, and how big
 SELECT COUNT(*) AS file_count,
        ROUND(AVG(file_size_in_bytes) / 1048576.0, 1) AS avg_mb,
        ROUND(SUM(file_size_in_bytes) / 1048576.0, 1) AS total_mb
-FROM "your_db"."inspections$files";
+FROM "osha"."inspection$files";
 
 
 -- ---------------------------------------------------------------------
 -- STEP 1. Two test copies: one unpartitioned, one partitioned by year
 --         (also re-measures Finding 2 with numbers you can show)
 -- ---------------------------------------------------------------------
-CREATE TABLE your_db.insp_flat
+CREATE TABLE osha.insp_flat
 WITH (
   table_type  = 'ICEBERG',
   is_external = false,
-  location    = 's3://your-bucket/iceberg-test/insp_flat/'
+  location    = 's3://dol-data-jd/iceberg-test/insp_flat/'
 ) AS
-SELECT * FROM your_db.inspections;
+SELECT * FROM osha.inspection;
 
-CREATE TABLE your_db.insp_part
+CREATE TABLE osha.insp_part
 WITH (
   table_type   = 'ICEBERG',
   is_external  = false,
-  location     = 's3://your-bucket/iceberg-test/insp_part/',
+  location     = 's3://dol-data-jd/iceberg-test/insp_part/',
   partitioning = ARRAY['year(open_date)']
 ) AS
-SELECT * FROM your_db.inspections;
+SELECT * FROM osha.inspection;
 
 -- Same query against each. Record data scanned and run time for both.
-SELECT COUNT(*) FROM your_db.insp_flat
+SELECT COUNT(*) FROM osha.insp_flat
 WHERE open_date BETWEEN DATE '2020-01-01' AND DATE '2020-12-31';
 
-SELECT COUNT(*) FROM your_db.insp_part
+SELECT COUNT(*) FROM osha.insp_part
 WHERE open_date BETWEEN DATE '2020-01-01' AND DATE '2020-12-31';
 -- Finding 2 check: if both scans are under 10 MB, the bill is identical.
 
@@ -64,17 +64,17 @@ WHERE open_date BETWEEN DATE '2020-01-01' AND DATE '2020-12-31';
 -- ---------------------------------------------------------------------
 -- STEP 2. Schema evolution
 -- ---------------------------------------------------------------------
-ALTER TABLE your_db.insp_part ADD COLUMNS (test_note string);
+ALTER TABLE osha.insp_part ADD COLUMNS (test_note string);
 
 -- Old rows should show NULL for the new column; no files rewritten.
-SELECT activity_nr, test_note FROM your_db.insp_part LIMIT 5;
+SELECT activity_nr, test_note FROM osha.insp_part LIMIT 5;
 
 -- Rename it. Iceberg tracks columns by ID, so data should survive.
-ALTER TABLE your_db.insp_part CHANGE COLUMN test_note writer_note string;
-SELECT activity_nr, writer_note FROM your_db.insp_part LIMIT 5;
+ALTER TABLE osha.insp_part CHANGE COLUMN test_note writer_note string;
+SELECT activity_nr, writer_note FROM osha.insp_part LIMIT 5;
 
 -- Did either change create a new snapshot? (Schema changes usually don't.)
-SELECT committed_at, operation FROM "your_db"."insp_part$snapshots"
+SELECT committed_at, operation FROM "osha"."insp_part$snapshots"
 ORDER BY committed_at;
 
 
@@ -85,11 +85,11 @@ ORDER BY committed_at;
 -- Run in both within a second or two of each other.
 
 -- Tab A:
-UPDATE your_db.insp_part SET writer_note = 'writer A'
+UPDATE osha.insp_part SET writer_note = 'writer A'
 WHERE year(open_date) = 2020;
 
 -- Tab B:
-UPDATE your_db.insp_part SET writer_note = 'writer B'
+UPDATE osha.insp_part SET writer_note = 'writer B'
 WHERE year(open_date) = 2020;
 
 -- Expect one to succeed and one to fail with a commit conflict
@@ -97,12 +97,12 @@ WHERE year(open_date) = 2020;
 -- If both succeed, they ran one after the other. Try again faster.
 
 -- Which writer won?
-SELECT writer_note, COUNT(*) FROM your_db.insp_part
+SELECT writer_note, COUNT(*) FROM osha.insp_part
 WHERE year(open_date) = 2020 GROUP BY writer_note;
 
 -- Athena writes UPDATEs as merge-on-read: look for new delete files.
 SELECT content, COUNT(*) AS files
-FROM "your_db"."insp_part$files" GROUP BY content;
+FROM "osha"."insp_part$files" GROUP BY content;
 -- content 0 = data files, 1 = position delete files
 
 
@@ -111,10 +111,10 @@ FROM "your_db"."insp_part$files" GROUP BY content;
 -- ---------------------------------------------------------------------
 -- Pick the snapshot_id from just before the UPDATE:
 SELECT committed_at, snapshot_id, operation
-FROM "your_db"."insp_part$snapshots" ORDER BY committed_at;
+FROM "osha"."insp_part$snapshots" ORDER BY committed_at;
 
 SELECT writer_note, COUNT(*)
-FROM your_db.insp_part FOR VERSION AS OF 1234567890123456789  -- paste id
+FROM osha.insp_part FOR VERSION AS OF 1234567890123456789  -- paste id
 WHERE year(open_date) = 2020 GROUP BY writer_note;
 -- Should show NULL: the pre-update state, read from the same table.
 
@@ -123,25 +123,25 @@ WHERE year(open_date) = 2020 GROUP BY writer_note;
 -- STEP 5. Small-files problem, then compaction
 -- ---------------------------------------------------------------------
 -- Run this INSERT about 10 times. Each run commits a tiny new file.
-INSERT INTO your_db.insp_part
-SELECT * FROM your_db.insp_part
+INSERT INTO osha.insp_part
+SELECT * FROM osha.insp_part
 WHERE year(open_date) = 2021 LIMIT 500;
 
 -- Count the damage
 SELECT COUNT(*) AS file_count,
        ROUND(AVG(file_size_in_bytes) / 1024.0, 1) AS avg_kb
-FROM "your_db"."insp_part$files";
+FROM "osha"."insp_part$files";
 
 -- Compact: rewrite small files and fold in the delete files
-OPTIMIZE your_db.insp_part REWRITE DATA USING BIN_PACK;
+OPTIMIZE osha.insp_part REWRITE DATA USING BIN_PACK;
 
 -- Re-count. Fewer, larger files, and the delete files should be gone.
 SELECT content, COUNT(*) AS files,
        ROUND(AVG(file_size_in_bytes) / 1048576.0, 2) AS avg_mb
-FROM "your_db"."insp_part$files" GROUP BY content;
+FROM "osha"."insp_part$files" GROUP BY content;
 
 -- Remove expired snapshots and orphaned files from S3
-VACUUM your_db.insp_part;
+VACUUM osha.insp_part;
 
 
 -- ---------------------------------------------------------------------
@@ -149,7 +149,7 @@ VACUUM your_db.insp_part;
 -- ---------------------------------------------------------------------
 -- Iceberg supports changing a table's partition spec in place.
 -- Athena may not expose this; Spark (EMR or a Glue job) does.
-ALTER TABLE your_db.insp_part ADD PARTITION FIELD month(open_date);
+ALTER TABLE osha.insp_part ADD PARTITION FIELD month(open_date);
 -- Record the exact error. "Athena can't evolve partitions" is a real
 -- engine limitation worth one line in the next write-up.
 
@@ -157,9 +157,9 @@ ALTER TABLE your_db.insp_part ADD PARTITION FIELD month(open_date);
 -- ---------------------------------------------------------------------
 -- STEP 7. Clean up the test copies
 -- ---------------------------------------------------------------------
-DROP TABLE your_db.insp_flat;
-DROP TABLE your_db.insp_part;
--- Then confirm s3://your-bucket/iceberg-test/ is empty; delete it if not.
+DROP TABLE osha.insp_flat;
+DROP TABLE osha.insp_part;
+-- Then confirm s3://dol-data-jd/iceberg-test/ is empty; delete it if not.
 
 
 -- =====================================================================
